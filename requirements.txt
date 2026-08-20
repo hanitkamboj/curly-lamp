@@ -1,0 +1,8 @@
+flask>=2.3
+pillow>=9.0
+numpy>=1.23
+mutagen>=1.45
+requests>=2.28
+spotdl>=4.5
+# ffmpeg must exist (Kaggle/Colab ship it). Optional fallback:
+# imageio-ffmpeg

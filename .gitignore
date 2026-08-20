@@ -1,0 +1,13 @@
+# runtime data
+media/
+workspace/
+logs/
+recordings/
+state.json*
+curly_live.out
+*.out
+
+# python
+__pycache__/
+*.pyc
+.venv/
