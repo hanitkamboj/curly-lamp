@@ -195,6 +195,36 @@ def _composer_frame_for_test(ready, phase, W, H):
 # ===========================================================================
 # MAIN
 # ===========================================================================
+def keepalive_loop(port, interval=90):
+    """Periodically ping the local server so the runtime never idles out
+    (Kaggle can sleep the session/public URL after ~40 min of no activity)."""
+    while True:
+        time.sleep(interval)
+        with contextlib.suppress(Exception):
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5).read()
+
+def _start_server(app, args):
+    threading.Thread(target=keepalive_loop, args=(args.port,), daemon=True).start()
+    if in_jupyter():
+        # Non-blocking: the cell completes, the server keeps running in a
+        # daemon thread, and the keepalive pings keep Kaggle awake.
+        t = threading.Thread(target=lambda: app.run(host=args.host, port=args.port,
+                                                     threaded=True, debug=False,
+                                                     use_reloader=False), daemon=True)
+        t.start()
+        for _ in range(60):
+            time.sleep(0.5)
+            with contextlib.suppress(Exception):
+                urllib.request.urlopen(f"http://127.0.0.1:{args.port}/api/health", timeout=2).read()
+                print("  ✓ server is up (running in background — cell complete, "
+                      "Kaggle will stay awake via keepalive pings)")
+                break
+        else:
+            print("  ⚠ server not responding yet — check the output above")
+    else:
+        app.run(host=args.host, port=args.port, threaded=True, debug=False,
+                use_reloader=False)
+
 def main():
     ap = argparse.ArgumentParser(description="CurlyLive — AI-driven live streamer")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -202,7 +232,9 @@ def main():
     ap.add_argument("--demo", action="store_true", help="generate a demo playlist and use it")
     ap.add_argument("--selftest", type=int, nargs="?", const=8, default=None,
                     metavar="SECONDS", help="record SECONDS to MP4 and verify the pipeline, then exit")
-    args = ap.parse_args()
+    # parse_known_args: in a Jupyter/Colab kernel sys.argv contains the
+    # kernel's own flags (e.g. -f /tmp/.../connection.json) which must be ignored
+    args, _unknown = ap.parse_known_args()
 
     print("=" * 62)
     print("  CURLY LIVE  v" + VERSION + "  —  AI-agent live streamer")
@@ -239,8 +271,11 @@ def main():
     print(f"  Admin panel : http://{local_ip()}:{args.port}/admin")
     print("  On Kaggle   : open the  'Public URL'  tab of the notebook")
     print("  On Colab    : use a tunnel  ->  npx localtunnel --port", args.port)
+    if in_jupyter():
+        print("  (running inside a notebook — server starts in background,")
+        print("   cell completes, keepalive pings keep Kaggle from sleeping)")
     print("-" * 62)
-    app.run(host=args.host, port=args.port, threaded=True, debug=False, use_reloader=False)
+    _start_server(app, args)
 
 if __name__ == "__main__":
     main()

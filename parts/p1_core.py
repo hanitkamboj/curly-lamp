@@ -72,7 +72,27 @@ import numpy as np
 # Config / paths
 # ---------------------------------------------------------------------------
 VERSION = "1.0.0"
-BASE_DIR = os.environ.get("CURLY_DIR", os.path.dirname(os.path.abspath(__file__)))
+
+def _default_base_dir():
+    env = os.environ.get("CURLY_DIR")
+    if env:
+        return env
+    # __file__ exists when run as a script; NOT when pasted into a
+    # Jupyter/Kaggle/Colab cell -> fall back to the working directory.
+    with contextlib.suppress(NameError):
+        d = os.path.dirname(os.path.abspath(__file__))
+        if d:
+            return d
+    return os.getcwd()
+
+def in_jupyter():
+    """True when running inside a Jupyter/Kaggle/Colab kernel."""
+    with contextlib.suppress(Exception):
+        from IPython import get_ipython
+        return get_ipython() is not None
+    return False
+
+BASE_DIR = _default_base_dir()
 for _sub in ("media/songs", "media/art", "media/layers", "media/tmp", "workspace", "logs", "recordings"):
     os.makedirs(os.path.join(BASE_DIR, _sub), exist_ok=True)
 

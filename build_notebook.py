@@ -101,8 +101,25 @@ else:
     print("  • and:    upload your songs CSV in /admin → Songs")
 '''
 
+KEEPALIVE_CELL = r'''# ============================================================
+# 4) KAGGLE ANTI-SLEEP — keeps the session / public URL awake
+#    (Kaggle can idle-sleep a notebook after ~40 min; this
+#     background process pings the server every 60s forever)
+# ============================================================
+import subprocess, time
+
+subprocess.run("pkill -f curly_keepalive || true", shell=True)
+with open("keepalive.sh", "w") as f:
+    f.write("#!/bin/bash\nwhile true; do curl -s -m 5 http://127.0.0.1:8080/api/health >/dev/null 2>&1; sleep 60; done\n")
+subprocess.Popen("nohup bash keepalive.sh > keepalive.log 2>&1 &", shell=True)
+time.sleep(1)
+print("✓ anti-sleep keepalive running (pings every 60s — cell completed,")
+print("  the background process keeps Kaggle awake). The server also")
+print("  self-pings every 90s internally.")
+'''
+
 TUNNEL_CELL = r'''# ============================================================
-# 4) COLAB ONLY — public URL via localtunnel
+# 5) COLAB ONLY — public URL via localtunnel
 #    (Kaggle users: skip this — use the 'Public URL' tab instead)
 # ============================================================
 import subprocess, time, re
@@ -127,11 +144,12 @@ print("to stop the tunnel:  !pkill -f localtunnel")
 '''
 
 STOP_CELL = r'''# ============================================================
-# 5) STOP everything
+# 6) STOP everything
 # ============================================================
 subprocess.run("pkill -f curly_live.py || true", shell=True)
+subprocess.run("pkill -f keepalive.sh || true", shell=True)
 subprocess.run("pkill -f localtunnel || true", shell=True)
-print("stopped.")
+print("stopped (server + anti-sleep keepalive).")
 '''
 
 MD1 = """# 🎶 CURLY LIVE — AI-agent live music video streamer for YouTube
@@ -194,6 +212,7 @@ nb = {
         {"cell_type": "code", "execution_count": None, "metadata": {}, "source": SETUP_CELL.splitlines(keepends=True)},
         {"cell_type": "code", "execution_count": None, "metadata": {}, "source": CODE_CELL.splitlines(keepends=True)},
         {"cell_type": "code", "execution_count": None, "metadata": {}, "source": RUN_CELL.splitlines(keepends=True)},
+        {"cell_type": "code", "execution_count": None, "metadata": {}, "source": KEEPALIVE_CELL.splitlines(keepends=True)},
         {"cell_type": "code", "execution_count": None, "metadata": {}, "source": TUNNEL_CELL.splitlines(keepends=True)},
         {"cell_type": "code", "execution_count": None, "metadata": {}, "source": STOP_CELL.splitlines(keepends=True)},
         {"cell_type": "markdown", "metadata": {}, "source": MD2.splitlines(keepends=True)},

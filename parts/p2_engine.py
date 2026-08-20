@@ -25,40 +25,59 @@ def _spotdl_auth_args():
         args += ["--auth-token", sp["sp_token"]]
     return args
 
+def _ffmpeg_arg():
+    """spotdl needs an ffmpeg binary; Kaggle/Colab have it on PATH, elsewhere
+    (and to stay deterministic) we point it at the same binary the app uses."""
+    return ["--ffmpeg", FFMPEG] if FFMPEG else []
+
+def _spotdl_base_args(out_dir, extra_threads=None):
+    a = ["--output", out_dir, "--format", "mp3", "--bitrate", "320k",
+         "--overwrite", "skip", "--max-filename-length", "120",
+         "--log-level", "WARNING"]
+    if extra_threads:
+        a += ["--threads", str(extra_threads)]
+    return a + _ffmpeg_arg() + _spotdl_auth_args()
+
 def expand_collection(url, title_hint=""):
-    """Expand a playlist/album/artist URL into per-track rows using
-    `spotdl save` (metadata to JSON). Returns list of (title, artist, url, kind)."""
+    """Expand a playlist/album URL into per-track rows.
+
+    SpotDL 4.5.x has no metadata-export command, so we bulk-download the
+    collection with spotdl's own threading, then enumerate the produced
+    files. Returns list of (title, artist, url, kind, pre_audio, pre_art) —
+    pre_audio/pre_art are empty for tracks that still need the normal pipeline.
+    """
     if not is_collection_url(url):
         return []
-    meta = os.path.join(TMP_DIR, f"meta_{short_hash(url)}.json")
     binp = _spotdl_bin()
     if not binp:
         return []
-    cmd = binp + ["save", "-o", meta] + _spotdl_auth_args() + [url]
-    S.dl_log(f"expanding collection: {url[:90]}")
-    rc, out, err = run_cmd(cmd, timeout=240)
+    tmp = os.path.join(TMP_DIR, "col_" + short_hash(url))
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    cmd = binp + _spotdl_base_args(tmp, extra_threads=4) + [url]
+    S.dl_log(f"expanding collection (bulk download): {url[:90]}")
+    rc, out, err = run_cmd(cmd, timeout=3600)
     rows = []
-    if rc == 0 and os.path.exists(meta):
-        try:
-            with open(meta) as f:
-                data = json.load(f)
-            songs = data if isinstance(data, list) else data.get("songs", data.get("tracks", []))
-            for s in songs:
-                if not isinstance(s, dict):
-                    continue
-                surl = s.get("url") or s.get("link") or ""
-                st = (s.get("title") or s.get("name") or "Unknown").strip()
-                ar = s.get("artist") or ""
-                if isinstance(ar, list):
-                    ar = ", ".join(str(x) for x in ar[:2])
-                if surl and "spotify" in surl:
-                    rows.append((st, str(ar).strip(), surl, "track"))
-        except Exception as e:
-            S.dl_log(f"meta parse error: {e}")
-    if not rows:
-        S.dl_log(f"could not expand collection (rc={rc}): {(err or out)[:200]}")
+    for root, _dirs, fns in os.walk(tmp):
+        for fn in sorted(fns):
+            if not fn.lower().endswith(".mp3"):
+                continue
+            fp = os.path.join(root, fn)
+            if os.path.getsize(fp) < 50_000:
+                continue
+            base = os.path.splitext(fn)[0]
+            ar, ti = (base.split(" - ", 1) + [""])[:2] if " - " in base else ("", base)
+            art = ""
+            for ext in (".jpg", ".jpeg", ".png"):
+                cand = os.path.splitext(fp)[0] + ext
+                if os.path.exists(cand):
+                    art = cand
+                    break
+            rows.append((ti.strip(), ar.strip(), "", "track", fp, art))
+    if rows:
+        S.dl_log(f"expanded {len(rows)} tracks from collection (all downloaded)")
     else:
-        S.dl_log(f"expanded {len(rows)} tracks from collection")
+        S.dl_log(f"could not expand collection (rc={rc}): {(err or out)[:200]}")
     return rows
 
 def _download_one(t):
@@ -69,11 +88,14 @@ def _download_one(t):
     tmp = os.path.join(TMP_DIR, "dl_" + t["id"])
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
-    cmd = binp + ["download", "-o", tmp, "--format", "mp3", "--bitrate", "320k",
-                  "--overwrite", "skip", "--max-filename-length", "120",
-                  "--log-level", "WARNING"] + _spotdl_auth_args()
-    if t["kind"] == "search" or not t["url"]:
-        q = f"{t['title']} {t['artist']}".strip()
+    # SpotDL 4.5.x flat CLI: `spotdl [options] <query>` (no "download" keyword,
+    # output dir is --output, not -o).
+    cmd = binp + _spotdl_base_args(tmp)
+    # Spotify search deep-links (open.spotify.com/search/<query>) -> SpotDL search
+    m = re.search(r"open\.spotify\.com/search/([^?/]+(?:/[^?]+)*)", t["url"] or "", re.I)
+    search_query = urllib.parse.unquote_plus(m.group(1)) if m else None
+    if t["kind"] == "search" or not t["url"] or search_query:
+        q = search_query or f"{t['title']} {t['artist']}".strip()
         cmd += ["--search-query", q]
     else:
         cmd += [t["url"]]
@@ -230,10 +252,15 @@ class DownloadManager:
                     continue
                 pending.append(tid)
             if not pending:
-                return False, "nothing to download"
+                # Nothing to download, but tracks may still need layer rendering
+                # (e.g. pre-downloaded from a collection expansion).
+                need_layers = [tid for tid in S.order
+                               if S.tracks.get(tid, {}).get("status") == "downloaded"]
+                if not need_layers:
+                    return False, "nothing to download"
             self.stop_flag.clear()
             S.dl["running"] = True
-            S.dl["phase"] = "audio"
+            S.dl["phase"] = "audio" if pending else "layers"
             S.dl["audio_total"] = len(pending)
             S.dl["audio_done"] = 0
             S.dl["art_total"] = len(pending)
@@ -293,9 +320,9 @@ class DownloadManager:
 
     def _layer_phase(self):
         """Pre-render every visual layer on all CPU cores (parallel pool)."""
-        targets = [t for t in S.order_of_ready()]
-        if not targets:
-            targets = [t for t in S.tracks_list() if t["status"] in ("ready", "downloaded")]
+        # Layer everything playable: fresh "downloaded" tracks plus "ready"
+        # ones (re-rendered so resolution/text changes propagate).
+        targets = [t for t in S.tracks_list() if t["status"] in ("ready", "downloaded")]
         if not targets:
             return
         with S.lock:
@@ -305,8 +332,15 @@ class DownloadManager:
             S.save()
         S.dl_log(f"pre-rendering layers for {len(targets)} tracks on {os.cpu_count()} cores")
         workers = clamp(os.cpu_count() or 2, 1, 8)
-        ctx = mp.get_context("spawn")
-        with cf.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+        # In a notebook kernel, spawn-based process pools try to re-import the
+        # (cell-based) main module and can hang — threads are safe there and
+        # still parallelize the numpy-heavy work (GIL is released in numpy).
+        if in_jupyter():
+            pool_cm = cf.ThreadPoolExecutor(max_workers=workers)
+            S.dl_log("using thread pool (notebook-safe parallel)")
+        else:
+            pool_cm = cf.ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"))
+        with pool_cm as pool:
             futs = {pool.submit(_render_layers_worker, t): t for t in targets}
             for fut in cf.as_completed(futs):
                 t = futs[fut]

@@ -398,6 +398,26 @@ def _player_action(action, args):
         return {"ok": True, "volume": S.settings["volume"]}
     return {"error": "unknown action"}
 
+def _register_row(row):
+    """Register a playlist row. 6-tuple rows may carry pre-downloaded
+    (audio, art) paths from a collection expansion."""
+    title, artist, url, kind = row[0], row[1], row[2], row[3]
+    pre_audio = row[4] if len(row) > 4 and row[4] else ""
+    pre_art = row[5] if len(row) > 5 and row[5] else ""
+    t = S.add_track(title, artist, url, kind)
+    if pre_audio and os.path.exists(pre_audio):
+        dur, tags = _read_audio(pre_audio)
+        if pre_art and os.path.exists(pre_art):
+            art_path = os.path.join(ART_DIR, t["id"] + ".jpg")
+            shutil.move(pre_art, art_path)
+        else:
+            art_path = _extract_art(t, pre_audio)
+        S.update_track(t["id"], file=pre_audio, art=art_path, dur=dur,
+                       status="downloaded",
+                       title=tags.get("title") or title,
+                       artist=tags.get("artist") or artist)
+    return t
+
 def _add_from_text(text):
     text = (text or "").strip()
     added = 0
@@ -405,14 +425,14 @@ def _add_from_text(text):
         rows = expand_collection(text) or [(text[:30], "", text, "track")]
     else:
         rows = parse_csv(text)
-    for (title, artist, url, kind) in rows:
-        if is_collection_url(url) and kind == "track":
-            sub = expand_collection(url, title)
-            for (st, sa, su, sk) in (sub or [(title, artist, url, "group")]):
-                S.add_track(st, sa, su, sk)
+    for row in rows:
+        if is_collection_url(row[2]) and row[3] == "track":
+            sub = expand_collection(row[2], row[0])
+            for srow in (sub or [(row[0], row[1], row[2], "group")]):
+                _register_row(srow)
                 added += 1
         else:
-            S.add_track(title, artist, url, kind)
+            _register_row(row)
             added += 1
     if added:
         DLM.start()

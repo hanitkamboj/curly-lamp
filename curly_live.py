@@ -72,7 +72,27 @@ import numpy as np
 # Config / paths
 # ---------------------------------------------------------------------------
 VERSION = "1.0.0"
-BASE_DIR = os.environ.get("CURLY_DIR", os.path.dirname(os.path.abspath(__file__)))
+
+def _default_base_dir():
+    env = os.environ.get("CURLY_DIR")
+    if env:
+        return env
+    # __file__ exists when run as a script; NOT when pasted into a
+    # Jupyter/Kaggle/Colab cell -> fall back to the working directory.
+    with contextlib.suppress(NameError):
+        d = os.path.dirname(os.path.abspath(__file__))
+        if d:
+            return d
+    return os.getcwd()
+
+def in_jupyter():
+    """True when running inside a Jupyter/Kaggle/Colab kernel."""
+    with contextlib.suppress(Exception):
+        from IPython import get_ipython
+        return get_ipython() is not None
+    return False
+
+BASE_DIR = _default_base_dir()
 for _sub in ("media/songs", "media/art", "media/layers", "media/tmp", "workspace", "logs", "recordings"):
     os.makedirs(os.path.join(BASE_DIR, _sub), exist_ok=True)
 
@@ -567,40 +587,59 @@ def _spotdl_auth_args():
         args += ["--auth-token", sp["sp_token"]]
     return args
 
+def _ffmpeg_arg():
+    """spotdl needs an ffmpeg binary; Kaggle/Colab have it on PATH, elsewhere
+    (and to stay deterministic) we point it at the same binary the app uses."""
+    return ["--ffmpeg", FFMPEG] if FFMPEG else []
+
+def _spotdl_base_args(out_dir, extra_threads=None):
+    a = ["--output", out_dir, "--format", "mp3", "--bitrate", "320k",
+         "--overwrite", "skip", "--max-filename-length", "120",
+         "--log-level", "WARNING"]
+    if extra_threads:
+        a += ["--threads", str(extra_threads)]
+    return a + _ffmpeg_arg() + _spotdl_auth_args()
+
 def expand_collection(url, title_hint=""):
-    """Expand a playlist/album/artist URL into per-track rows using
-    `spotdl save` (metadata to JSON). Returns list of (title, artist, url, kind)."""
+    """Expand a playlist/album URL into per-track rows.
+
+    SpotDL 4.5.x has no metadata-export command, so we bulk-download the
+    collection with spotdl's own threading, then enumerate the produced
+    files. Returns list of (title, artist, url, kind, pre_audio, pre_art) —
+    pre_audio/pre_art are empty for tracks that still need the normal pipeline.
+    """
     if not is_collection_url(url):
         return []
-    meta = os.path.join(TMP_DIR, f"meta_{short_hash(url)}.json")
     binp = _spotdl_bin()
     if not binp:
         return []
-    cmd = binp + ["save", "-o", meta] + _spotdl_auth_args() + [url]
-    S.dl_log(f"expanding collection: {url[:90]}")
-    rc, out, err = run_cmd(cmd, timeout=240)
+    tmp = os.path.join(TMP_DIR, "col_" + short_hash(url))
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    cmd = binp + _spotdl_base_args(tmp, extra_threads=4) + [url]
+    S.dl_log(f"expanding collection (bulk download): {url[:90]}")
+    rc, out, err = run_cmd(cmd, timeout=3600)
     rows = []
-    if rc == 0 and os.path.exists(meta):
-        try:
-            with open(meta) as f:
-                data = json.load(f)
-            songs = data if isinstance(data, list) else data.get("songs", data.get("tracks", []))
-            for s in songs:
-                if not isinstance(s, dict):
-                    continue
-                surl = s.get("url") or s.get("link") or ""
-                st = (s.get("title") or s.get("name") or "Unknown").strip()
-                ar = s.get("artist") or ""
-                if isinstance(ar, list):
-                    ar = ", ".join(str(x) for x in ar[:2])
-                if surl and "spotify" in surl:
-                    rows.append((st, str(ar).strip(), surl, "track"))
-        except Exception as e:
-            S.dl_log(f"meta parse error: {e}")
-    if not rows:
-        S.dl_log(f"could not expand collection (rc={rc}): {(err or out)[:200]}")
+    for root, _dirs, fns in os.walk(tmp):
+        for fn in sorted(fns):
+            if not fn.lower().endswith(".mp3"):
+                continue
+            fp = os.path.join(root, fn)
+            if os.path.getsize(fp) < 50_000:
+                continue
+            base = os.path.splitext(fn)[0]
+            ar, ti = (base.split(" - ", 1) + [""])[:2] if " - " in base else ("", base)
+            art = ""
+            for ext in (".jpg", ".jpeg", ".png"):
+                cand = os.path.splitext(fp)[0] + ext
+                if os.path.exists(cand):
+                    art = cand
+                    break
+            rows.append((ti.strip(), ar.strip(), "", "track", fp, art))
+    if rows:
+        S.dl_log(f"expanded {len(rows)} tracks from collection (all downloaded)")
     else:
-        S.dl_log(f"expanded {len(rows)} tracks from collection")
+        S.dl_log(f"could not expand collection (rc={rc}): {(err or out)[:200]}")
     return rows
 
 def _download_one(t):
@@ -611,11 +650,14 @@ def _download_one(t):
     tmp = os.path.join(TMP_DIR, "dl_" + t["id"])
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
-    cmd = binp + ["download", "-o", tmp, "--format", "mp3", "--bitrate", "320k",
-                  "--overwrite", "skip", "--max-filename-length", "120",
-                  "--log-level", "WARNING"] + _spotdl_auth_args()
-    if t["kind"] == "search" or not t["url"]:
-        q = f"{t['title']} {t['artist']}".strip()
+    # SpotDL 4.5.x flat CLI: `spotdl [options] <query>` (no "download" keyword,
+    # output dir is --output, not -o).
+    cmd = binp + _spotdl_base_args(tmp)
+    # Spotify search deep-links (open.spotify.com/search/<query>) -> SpotDL search
+    m = re.search(r"open\.spotify\.com/search/([^?/]+(?:/[^?]+)*)", t["url"] or "", re.I)
+    search_query = urllib.parse.unquote_plus(m.group(1)) if m else None
+    if t["kind"] == "search" or not t["url"] or search_query:
+        q = search_query or f"{t['title']} {t['artist']}".strip()
         cmd += ["--search-query", q]
     else:
         cmd += [t["url"]]
@@ -772,10 +814,15 @@ class DownloadManager:
                     continue
                 pending.append(tid)
             if not pending:
-                return False, "nothing to download"
+                # Nothing to download, but tracks may still need layer rendering
+                # (e.g. pre-downloaded from a collection expansion).
+                need_layers = [tid for tid in S.order
+                               if S.tracks.get(tid, {}).get("status") == "downloaded"]
+                if not need_layers:
+                    return False, "nothing to download"
             self.stop_flag.clear()
             S.dl["running"] = True
-            S.dl["phase"] = "audio"
+            S.dl["phase"] = "audio" if pending else "layers"
             S.dl["audio_total"] = len(pending)
             S.dl["audio_done"] = 0
             S.dl["art_total"] = len(pending)
@@ -835,9 +882,9 @@ class DownloadManager:
 
     def _layer_phase(self):
         """Pre-render every visual layer on all CPU cores (parallel pool)."""
-        targets = [t for t in S.order_of_ready()]
-        if not targets:
-            targets = [t for t in S.tracks_list() if t["status"] in ("ready", "downloaded")]
+        # Layer everything playable: fresh "downloaded" tracks plus "ready"
+        # ones (re-rendered so resolution/text changes propagate).
+        targets = [t for t in S.tracks_list() if t["status"] in ("ready", "downloaded")]
         if not targets:
             return
         with S.lock:
@@ -847,8 +894,15 @@ class DownloadManager:
             S.save()
         S.dl_log(f"pre-rendering layers for {len(targets)} tracks on {os.cpu_count()} cores")
         workers = clamp(os.cpu_count() or 2, 1, 8)
-        ctx = mp.get_context("spawn")
-        with cf.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+        # In a notebook kernel, spawn-based process pools try to re-import the
+        # (cell-based) main module and can hang — threads are safe there and
+        # still parallelize the numpy-heavy work (GIL is released in numpy).
+        if in_jupyter():
+            pool_cm = cf.ThreadPoolExecutor(max_workers=workers)
+            S.dl_log("using thread pool (notebook-safe parallel)")
+        else:
+            pool_cm = cf.ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"))
+        with pool_cm as pool:
             futs = {pool.submit(_render_layers_worker, t): t for t in targets}
             for fut in cf.as_completed(futs):
                 t = futs[fut]
@@ -1848,6 +1902,26 @@ def _player_action(action, args):
         return {"ok": True, "volume": S.settings["volume"]}
     return {"error": "unknown action"}
 
+def _register_row(row):
+    """Register a playlist row. 6-tuple rows may carry pre-downloaded
+    (audio, art) paths from a collection expansion."""
+    title, artist, url, kind = row[0], row[1], row[2], row[3]
+    pre_audio = row[4] if len(row) > 4 and row[4] else ""
+    pre_art = row[5] if len(row) > 5 and row[5] else ""
+    t = S.add_track(title, artist, url, kind)
+    if pre_audio and os.path.exists(pre_audio):
+        dur, tags = _read_audio(pre_audio)
+        if pre_art and os.path.exists(pre_art):
+            art_path = os.path.join(ART_DIR, t["id"] + ".jpg")
+            shutil.move(pre_art, art_path)
+        else:
+            art_path = _extract_art(t, pre_audio)
+        S.update_track(t["id"], file=pre_audio, art=art_path, dur=dur,
+                       status="downloaded",
+                       title=tags.get("title") or title,
+                       artist=tags.get("artist") or artist)
+    return t
+
 def _add_from_text(text):
     text = (text or "").strip()
     added = 0
@@ -1855,14 +1929,14 @@ def _add_from_text(text):
         rows = expand_collection(text) or [(text[:30], "", text, "track")]
     else:
         rows = parse_csv(text)
-    for (title, artist, url, kind) in rows:
-        if is_collection_url(url) and kind == "track":
-            sub = expand_collection(url, title)
-            for (st, sa, su, sk) in (sub or [(title, artist, url, "group")]):
-                S.add_track(st, sa, su, sk)
+    for row in rows:
+        if is_collection_url(row[2]) and row[3] == "track":
+            sub = expand_collection(row[2], row[0])
+            for srow in (sub or [(row[0], row[1], row[2], "group")]):
+                _register_row(srow)
                 added += 1
         else:
-            S.add_track(title, artist, url, kind)
+            _register_row(row)
             added += 1
     if added:
         DLM.start()
@@ -3346,6 +3420,36 @@ def _composer_frame_for_test(ready, phase, W, H):
 # ===========================================================================
 # MAIN
 # ===========================================================================
+def keepalive_loop(port, interval=90):
+    """Periodically ping the local server so the runtime never idles out
+    (Kaggle can sleep the session/public URL after ~40 min of no activity)."""
+    while True:
+        time.sleep(interval)
+        with contextlib.suppress(Exception):
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=5).read()
+
+def _start_server(app, args):
+    threading.Thread(target=keepalive_loop, args=(args.port,), daemon=True).start()
+    if in_jupyter():
+        # Non-blocking: the cell completes, the server keeps running in a
+        # daemon thread, and the keepalive pings keep Kaggle awake.
+        t = threading.Thread(target=lambda: app.run(host=args.host, port=args.port,
+                                                     threaded=True, debug=False,
+                                                     use_reloader=False), daemon=True)
+        t.start()
+        for _ in range(60):
+            time.sleep(0.5)
+            with contextlib.suppress(Exception):
+                urllib.request.urlopen(f"http://127.0.0.1:{args.port}/api/health", timeout=2).read()
+                print("  ✓ server is up (running in background — cell complete, "
+                      "Kaggle will stay awake via keepalive pings)")
+                break
+        else:
+            print("  ⚠ server not responding yet — check the output above")
+    else:
+        app.run(host=args.host, port=args.port, threaded=True, debug=False,
+                use_reloader=False)
+
 def main():
     ap = argparse.ArgumentParser(description="CurlyLive — AI-driven live streamer")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -3353,7 +3457,9 @@ def main():
     ap.add_argument("--demo", action="store_true", help="generate a demo playlist and use it")
     ap.add_argument("--selftest", type=int, nargs="?", const=8, default=None,
                     metavar="SECONDS", help="record SECONDS to MP4 and verify the pipeline, then exit")
-    args = ap.parse_args()
+    # parse_known_args: in a Jupyter/Colab kernel sys.argv contains the
+    # kernel's own flags (e.g. -f /tmp/.../connection.json) which must be ignored
+    args, _unknown = ap.parse_known_args()
 
     print("=" * 62)
     print("  CURLY LIVE  v" + VERSION + "  —  AI-agent live streamer")
@@ -3390,8 +3496,11 @@ def main():
     print(f"  Admin panel : http://{local_ip()}:{args.port}/admin")
     print("  On Kaggle   : open the  'Public URL'  tab of the notebook")
     print("  On Colab    : use a tunnel  ->  npx localtunnel --port", args.port)
+    if in_jupyter():
+        print("  (running inside a notebook — server starts in background,")
+        print("   cell completes, keepalive pings keep Kaggle from sleeping)")
     print("-" * 62)
-    app.run(host=args.host, port=args.port, threaded=True, debug=False, use_reloader=False)
+    _start_server(app, args)
 
 if __name__ == "__main__":
     main()
